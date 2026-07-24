@@ -15,6 +15,7 @@ import sys
 import uuid
 import re
 import time 
+from collections import deque
 from datetime import datetime, timezone, timedelta
 
 import yaml
@@ -46,42 +47,50 @@ from grpo_config import get_training_json as get_grpo_training_json
 import pathlib
 from transformers import AutoConfig
 import lr_utils
+from logging_utils import get_logger
 
-def run_cmd_with_log(cmd: str, log_file_path: str, env_vars: dict = None):
-    # print(f"Running command: {cmd}", flush=True)
-    with open(log_file_path, "w") as log_file:
-        # Prepare environment variables
-        process_env = os.environ.copy()
-        if env_vars:
-            process_env.update(env_vars)
+logger = get_logger(__name__)
 
-        # Run the command, capturing stdout and stderr
-        process = subprocess.Popen(
+
+def run_cmd_with_log(cmd: str, log_context: str, env_vars: dict = None):
+    """Run a child command and emit its combined output through the logger."""
+    process_env = os.environ.copy()
+    if env_vars:
+        process_env.update(env_vars)
+
+    process = subprocess.Popen(
+        cmd,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=process_env,
+    )
+
+    output_lines = deque(
+        maxlen=int(os.environ.get("CHILD_LOG_TAIL_LINES", "2000"))
+    )
+    for line in process.stdout:
+        clean_line = line.rstrip()
+        output_lines.append(clean_line)
+        if clean_line:
+            logger.info("[%s] %s", log_context, clean_line)
+
+    return_code = process.wait()
+    output = "\n".join(output_lines)
+    if return_code != 0:
+        logger.error(
+            "[%s] command failed with exit code %s: %s\n"
+            "Captured child output:\n%s",
+            log_context,
+            return_code,
             cmd,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=process_env,
+            output or "<no output>",
         )
-
-        # Stream output to both console and log file.
-        # Use sys.stdout.write (not print) so this forwarding survives the
-        # SN56_QUIET print shim: each child process already scrubs its own
-        # strategy chatter at the source, so the lines bubbling up here are
-        # error/traceback output we want to keep visible in the shared logs.
-        for line in process.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            log_file.write(line)
-            log_file.flush()
-
-        # Wait for the process to complete
-        return_code = process.wait()
-
-        # Log the return code
-        log_file.write(f"\nProcess completed with return code: {return_code}\n")
+    else:
+        logger.info("[%s] command completed successfully", log_context)
+    return return_code, output
 
 
 def replace_args_in_cmd(cmd: str, arg_name: str, arg_value: str):
@@ -153,9 +162,7 @@ OOM_ERROR = "torch.OutOfMemoryError: CUDA out of memory"
 VLLM_OOM_ERROR = "ValueError: No available memory for the cache blocks"
 
 
-def get_error_type(log_path: str):
-    with open(log_path, "r") as f:
-        text = f.read()
+def get_error_type(text: str):
     if OOM_ERROR in text:
         return OOM_ERROR
     elif VLLM_OOM_ERROR in text:
@@ -174,12 +181,12 @@ def extract_output_dir(train_cmd: str) -> str:
 
 def run_training(
     train_cmd: str,
-    log_path: str,
     task_id: str,
     retries: int,
     task_type: str,
     expected_repo_name: str,
 ):
+    previous_output = ""
     for i in range(retries):
         print(
             f"************* Training attempt {i+1}/{retries} for task {task_id}*************",
@@ -187,8 +194,8 @@ def run_training(
         )
         if i > 0:  # there was something wrong so we will reduce the batch_size
             # first check if the training is OOM
-            if os.path.exists(log_path):
-                error_type = get_error_type(log_path)
+            if previous_output:
+                error_type = get_error_type(previous_output)
                 if error_type == OOM_ERROR:
                     current_batch_size = extract_value_from_cmd(
                         train_cmd, "per_device_train_batch_size"
@@ -245,18 +252,25 @@ def run_training(
                         print(f"VLLM OOM error, disable VLLM", flush=True)
                         train_cmd = replace_args_in_cmd(train_cmd, "use_vllm", "False")
 
-        # empty the log file if it exists
-        if os.path.exists(log_path):
-            with open(log_path, "w") as f:
-                f.write("STARTING TRAINING")
-
         training_env_vars = {
             "WANDB_MODE": "offline",
             "WANDB_RUN_ID": f"{task_id}_{expected_repo_name}",
             "WANDB_NAME": f"{task_id}_{expected_repo_name}",
         }
 
-        run_cmd_with_log(train_cmd, log_path, env_vars=training_env_vars)
+        return_code, previous_output = run_cmd_with_log(
+            train_cmd,
+            f"training task={task_id} attempt={i + 1}",
+            env_vars=training_env_vars,
+        )
+        if return_code != 0:
+            logger.error(
+                "Training attempt %s/%s failed with exit code %s for task %s",
+                i + 1,
+                retries,
+                return_code,
+                task_id,
+            )
         # check if training is successfully here so we can break the loop; if output_dir contains file: "successs.txt" return true
         output_dir = extract_value_from_cmd(train_cmd, "output_dir")
         if os.path.exists(os.path.join(output_dir, "success.txt")):
@@ -415,19 +429,25 @@ def main():
     is_openai = False
     if is_openai_model(original_model_name):
         print("Upgrading python packages for openai model", flush=True)
-        run_cmd_with_log(
+        return_code, _ = run_cmd_with_log(
             "pip uninstall -y transformers && pip install transformers==4.55.0",
-            os.path.join(ds_folder, f"upgrade_transformers.log"),
+            "upgrade transformers",
         )
+        if return_code != 0:
+            raise RuntimeError("Failed to install the transformers version required by the model")
         # upgrade deepspeed
-        run_cmd_with_log(
+        return_code, _ = run_cmd_with_log(
             "pip uninstall -y deepspeed && pip install deepspeed==0.17.4",
-            os.path.join(ds_folder, f"upgrade_deepspeed.log"),
+            "upgrade deepspeed",
         )
+        if return_code != 0:
+            raise RuntimeError("Failed to install the deepspeed version required by the model")
         # install kernel
-        run_cmd_with_log(
-            "pip install kernels==0.9.0", os.path.join(ds_folder, f"install_kernel.log")
+        return_code, _ = run_cmd_with_log(
+            "pip install kernels==0.9.0", "install kernels"
         )
+        if return_code != 0:
+            raise RuntimeError("Failed to install kernels required by the model")
         is_openai = True
 
     train_info = {
@@ -480,9 +500,14 @@ def main():
     with open(request_path, "w") as f:
         json.dump(train_info, f, indent=4, ensure_ascii=False)
 
-    run_cmd_with_log(
-        tokenize_cmd, os.path.join(ds_folder, f"tokenize_{args.task_id}.log")
+    tokenize_return_code, _ = run_cmd_with_log(
+        tokenize_cmd, f"tokenization task={args.task_id}"
     )
+    if tokenize_return_code != 0:
+        raise RuntimeError(
+            f"Tokenization failed with exit code {tokenize_return_code}; "
+            "the child-process output was emitted through the logger"
+        )
 
     # Single training run — no multi-restart LR search.
     # LR is set by lr_finder (stats-based) in the config module.
@@ -513,45 +538,50 @@ def main():
     state["mode"] = "finish"
     state["train"] = {
         "train_cmd": train_cmd,
-        "log_path": os.path.join(ds_folder, f"train_{args.task_id}.log"),
         "lr": cmd_lr,
         "output_dir": run_output_dir,
         "start_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     set_state(state)
 
-    log_path = state["train"]["log_path"]
     success = run_training(
         train_cmd,
-        log_path,
         args.task_id,
         args.retries,
         args.task_type,
         args.expected_repo_name,
     )
 
-    if not success:
-        print(f"[sn56] Treino FALHOU", flush=True)
+    if success:
+        logger.info("Training completed successfully for task %s", args.task_id)
     else:
-        print(f"[sn56] Treino finalizado com sucesso", flush=True)
+        logger.error(
+            "Training failed for task %s after all %s attempt(s); "
+            "child-process errors were emitted above",
+            args.task_id,
+            args.retries,
+        )
 
-    if not os.path.exists(submission_dir) or len(os.listdir(submission_dir)) < 2:
-        print(f"Training failed for task {args.task_id}", flush=True)
-    else:
+    has_submission = os.path.isdir(submission_dir) and len(os.listdir(submission_dir)) >= 2
+    if success and has_submission:
         print(f"Training successfully done for task {args.task_id}", flush=True)
         train_success = True
+    elif success:
+        logger.error(
+            "Training reported success but submission directory is missing "
+            "or incomplete: %s",
+            submission_dir,
+        )
 
     if not train_success:
-        print(f"Training failed for task {args.task_id}", flush=True)
-        # add noise to the model
-        add_noise_cmd = f"python add_random_noise.py {model_path} {submission_dir}"
-        run_cmd_with_log(
-            add_noise_cmd, os.path.join(ds_folder, f"add_noise_{args.task_id}.log")
+        raise RuntimeError(
+            f"Training failed for task {args.task_id}; refusing to create a "
+            "noise fallback or continue to upload"
         )
 
     # Final safety net: patch config.json architectures in case the callback
-    # didn't run (e.g. add_random_noise path). See customized_trainer.py for
-    # the primary patch that runs on every checkpoint copy.
+    # did not run. See customized_trainer.py for the primary patch that runs
+    # on every checkpoint copy.
     patch_submission_config(model_path, submission_dir)
 
     patch_wandb_symlinks(train_cst.WANDB_LOGS_DIR)
