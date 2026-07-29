@@ -87,7 +87,12 @@ CURRENT_STAGE="training"
 TRAIN_TIMEOUT_SECONDS=$(awk \
     -v hours="$HOURS_TO_COMPLETE" \
     'BEGIN { seconds = (hours * 3600) - 300; printf "%.0f", (seconds < 60 ? 60 : seconds) }')
-log "Starting training with timeout=${TRAIN_TIMEOUT_SECONDS}s, max_steps=${MAX_STEPS:--1}, min_steps=${MIN_STEPS:-100}, retries=${RETRIES:-8}"
+# This is the one authoritative training deadline. Passing an absolute value
+# keeps Python startup work and any child-process retries on the same clock as
+# GNU timeout instead of granting each layer a fresh relative budget.
+TRAIN_START_EPOCH=$(date +%s)
+TRAIN_DEADLINE_EPOCH=$(( TRAIN_START_EPOCH + TRAIN_TIMEOUT_SECONDS ))
+log "Starting training with timeout=${TRAIN_TIMEOUT_SECONDS}s, deadline_epoch=${TRAIN_DEADLINE_EPOCH}, max_steps=${MAX_STEPS:--1}, min_steps=${MIN_STEPS:-100}, retries=${RETRIES:-8}"
 
 mkdir -p "$TRAIN_WORK_DIR"
 timeout --signal=TERM --kill-after=60s "$TRAIN_TIMEOUT_SECONDS" \
@@ -99,6 +104,7 @@ timeout --signal=TERM --kill-after=60s "$TRAIN_TIMEOUT_SECONDS" \
         --task-type "$TASK_TYPE" \
         --file-format "${FILE_FORMAT:-s3}" \
         --hours-to-complete "$HOURS_TO_COMPLETE" \
+        --training-deadline-epoch "$TRAIN_DEADLINE_EPOCH" \
         --expected-repo-name "$EXPECTED_REPO_NAME" \
         --max-data-size "${MAX_DATA_SIZE:--1}" \
         --max-steps "${MAX_STEPS:--1}" \

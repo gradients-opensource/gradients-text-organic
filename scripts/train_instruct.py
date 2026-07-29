@@ -509,6 +509,9 @@ def main():
         periodic_save_steps=periodic_save_steps,
         steps_per_epoch=total_steps_per_epoch,
         max_steps=max_steps,
+        # Disk averaging evaluates the averaged checkpoint once more during
+        # on_train_end, in addition to the final scheduled evaluation.
+        finalization_eval_count=2 if _avg_mode == "disk" else 1,
     )
     _trainer_kwargs = dict(
         model=model,
@@ -820,8 +823,9 @@ def main():
         _blocks_per_rank = len(dev_ds) / max(1, training_args.world_size)
         _dev_pass_secs = 2.0 * _blocks_per_rank * _micro_cost + 120
         _extra_min = min(15.0, max(2.0, _dev_pass_secs / 60))
-        when_to_eval_handler.save_before_remaining_time = (
-            train_request["save_before_remaining_time"] + _extra_min
+        when_to_eval_handler.ensure_reserve_minutes(
+            when_to_eval_handler.base_save_before_remaining_time + _extra_min,
+            reason=f"dev-pass estimado em {_dev_pass_secs:.0f}s",
         )
         log_info(
             f"[sn56][devfit] orçamento ~{_dev_pass_secs:.0f}s "

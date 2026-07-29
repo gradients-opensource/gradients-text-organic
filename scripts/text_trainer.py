@@ -16,7 +16,7 @@ import uuid
 import re
 import time 
 from collections import deque
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 
 import yaml
 from transformers import AutoTokenizer
@@ -48,6 +48,7 @@ import pathlib
 from transformers import AutoConfig
 import lr_utils
 from logging_utils import get_logger
+from deadline_utils import format_training_deadline, resolve_training_deadline
 
 logger = get_logger(__name__)
 
@@ -354,6 +355,15 @@ def main():
         required=True,
         help="Number of hours to complete the task",
     )
+    parser.add_argument(
+        "--training-deadline-epoch",
+        type=int,
+        default=None,
+        help=(
+            "Absolute Unix timestamp enforced by the outer training timeout. "
+            "Direct invocations fall back to hours-to-complete minus five minutes."
+        ),
+    )
     parser.add_argument("--expected-repo-name", help="Expected repository name")
     parser.add_argument(
         "--max-data-size",
@@ -415,11 +425,23 @@ def main():
     output_dir = f"/workspace/scripts/soutputs/{args.task_id}"
     os.makedirs(output_dir, exist_ok=True)
 
-    end_time = datetime.now(timezone.utc) + timedelta(
-        hours=args.hours_to_complete - 3 / 60
-    )  # assume that 3 minutes to go this far
-    end_time = end_time.strftime("%Y-%m-%d %H:%M:%S")
-    print("end_time: ", end_time, flush=True)
+    try:
+        training_deadline = resolve_training_deadline(
+            args.hours_to_complete,
+            args.training_deadline_epoch,
+        )
+    except (OverflowError, OSError, ValueError) as e:
+        parser.error(f"invalid training deadline: {e}")
+    end_time = format_training_deadline(training_deadline)
+    deadline_source = (
+        "entrypoint" if args.training_deadline_epoch is not None else "fallback"
+    )
+    print(
+        f"end_time: {end_time} UTC "
+        f"(training_deadline_epoch={int(training_deadline.timestamp())}, "
+        f"source={deadline_source})",
+        flush=True,
+    )
 
     ds_folder = "datasets"
     os.makedirs(ds_folder, exist_ok=True)
@@ -456,6 +478,7 @@ def main():
         "task_id": args.task_id,
         "dataset": dataset_path,
         "hours_to_complete": args.hours_to_complete,
+        "training_deadline_epoch": int(training_deadline.timestamp()),
         "expected_repo_name": args.expected_repo_name,
         "end_time": end_time,
         "dataset_type": dataset_type_dict,

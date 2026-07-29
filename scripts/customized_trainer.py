@@ -1,6 +1,5 @@
 from transformers import GenerationConfig
 import datetime
-from datetime import timezone
 from transformers import (
     TrainerCallback,
     TrainerState,
@@ -14,6 +13,7 @@ from transformers.trainer_utils import is_main_process
 import wandb
 import torch
 from state_manager import get_state, set_state
+from deadline_utils import WhenToEvalHandler
 MAX_TRIES = 9
 
 
@@ -205,7 +205,7 @@ class CustomEvalSaveCallback(TrainerCallback):
             if is_main_process(LOCAL_RANK):
                 set_state(my_state)
                 # print(log_content, flush=True)
-        
+
             
         when_to_eval = self.function_when_to_evaluate(state.global_step)
         if when_to_eval["eval"]:
@@ -269,11 +269,20 @@ class CustomEvalSaveCallback(TrainerCallback):
             if self.best_checkpoint_info is not None:
                 print(f"passo={state.global_step}: perda={eval_loss} >= melhor={self.best_checkpoint_info['loss']}, sem atualização", flush=True)
 
+        # A measured evaluation is the best predictor of the final evaluation
+        # cost. Widen the wall-clock reserve before the one-shot final trigger;
+        # disk averaging accounts for its additional train-end evaluation.
+        eval_runtime = metrics.get("eval_runtime", 0)
+        record_runtime = getattr(
+            self.function_when_to_evaluate, "record_evaluation_runtime", None
+        )
+        if callable(record_runtime):
+            record_runtime(eval_runtime)
+
         # After first real eval: use measured runtime to adjust eval frequency.
         # Budget 10% of remaining time for evals. Only widens the interval (never shrinks).
         if not self._eval_timing_adjusted and self.end_time and self.total_steps_all_epochs > 0:
             self._eval_timing_adjusted = True
-            eval_runtime = metrics.get("eval_runtime", 0)
             if eval_runtime > 0:
                 try:
                     end_obj = datetime.datetime.strptime(self.end_time, "%Y-%m-%d %H:%M:%S")
@@ -398,48 +407,6 @@ class GRPOCustomEvalSaveCallback(CustomEvalSaveCallback):
             return eval_loss / 3
         else:
             return eval_loss * 3
-
-
-def check_remaining_time_less_than_minutes(end_time: str, minutes: int) -> bool: 
-    end_time = datetime.datetime.strptime(end_time, "%Y-%m-%d %H:%M:%S")
-    end_time = end_time.replace(tzinfo=timezone.utc)  # Make end_time timezone-aware in UTC
-    now = datetime.datetime.now(timezone.utc)
-    time_diff = end_time - now
-    result =  time_diff.total_seconds() < minutes * 60
-    if result:
-        print(f"agora={now} fim={end_time} diff={time_diff}", flush=True)
-    return result
-
-
-class WhenToEvalHandler:
-    def __init__(self, end_time: str, save_before_remaining_time: int = 3, periodic_save_steps: int = -1, steps_per_epoch: int = -1, max_steps: int = -1):
-        self.save_before_remaining_time = save_before_remaining_time
-        self.run_eval = False
-        self.end_time = end_time
-        self.periodic_save_steps = periodic_save_steps
-        self.steps_per_epoch = steps_per_epoch
-        self.max_steps = max_steps
-
-    def __call__(self, global_step: int) -> dict:
-        
-        if self.steps_per_epoch > 0 and global_step % self.steps_per_epoch == 0 and global_step > 1:
-            return {"eval": True, "reason": "epoch"}
-        
-        if self.periodic_save_steps > 0 and global_step % self.periodic_save_steps == 0 and global_step > 1:
-            return {"eval": True, "reason": "periodic"}
-        
-        if self.save_before_remaining_time > 0 and not self.run_eval:
-            if check_remaining_time_less_than_minutes(self.end_time, self.save_before_remaining_time):
-                print(f"tempo acabando, avaliando e salvando", flush=True)
-                # the eval time might be higher than the end_time, so we need to let the pod not stop by setting a flag for this
-                self.run_eval = True
-                return {"eval": True, "reason": "end_time"}
-        
-        if self.max_steps != -1 and global_step == self.max_steps:
-            print(f"teto atingido: {self.max_steps} passos", flush=True)
-            return {"eval": True, "reason": "max_step"}
-
-        return {"eval": False, "reason": "none"}
 
 
 def set_generation_config(model_name, model):
