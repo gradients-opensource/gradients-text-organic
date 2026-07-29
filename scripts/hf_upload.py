@@ -4,8 +4,10 @@ import os
 from pathlib import Path
 
 from huggingface_hub import HfApi
+from huggingface_hub.utils import validate_repo_id
 
 from logging_utils import get_logger
+from model_card_utils import normalize_model_card_base_model
 
 
 logger = get_logger(__name__)
@@ -52,7 +54,17 @@ def main() -> None:
     hf_username = _required_env("HUGGINGFACE_USERNAME")
     repo_name = _required_env("EXPECTED_REPO_NAME")
     task_id = _required_env("TASK_ID")
+    base_model_id = _required_env("MODEL")
     local_folder = Path(_required_env("LOCAL_FOLDER")).resolve()
+
+    # Generated Trainer/Axolotl model cards may contain the downloaded local
+    # model path. Hugging Face validates README YAML before accepting any files
+    # and requires base_model to be a Hub repository ID.
+    validate_repo_id(base_model_id)
+    if normalize_model_card_base_model(
+        local_folder / "README.md", base_model_id
+    ):
+        logger.info("Normalized README.md base_model metadata to %s", base_model_id)
 
     _validate_submission(local_folder)
 
