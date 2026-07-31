@@ -268,7 +268,9 @@ def get_training_json(train_info: dict) -> dict:
         "warmup_steps": warmup_steps,
         "use_liger": get_use_liger(model_architecture),
         "optimizer": "paged_adamw_8bit",
-        "use_lora": config.get("use_lora", False),
+        # Temporary global override: run full-weight fine-tuning for every
+        # model size, regardless of the bucket's usual LoRA preference.
+        "use_lora": False,
         "disable_fa": disable_flash_attention(model_architecture, model_name),
         "gpu_nums": config["gpu_count"],
         "output_dir": train_info["output_dir"],
@@ -281,11 +283,10 @@ def get_training_json(train_info: dict) -> dict:
         "beta": 0.5,
         "use_vllm": get_use_vllm(model_architecture, model_name, model_path),
         "tensor_parallel": config.get("tensor_parallel", False),
-        "use_4bit": config.get("use_4bit", False),
+        # The 4-bit path is QLoRA-only here, so it must also be off while
+        # full-weight fine-tuning is forced.
+        "use_4bit": False,
     }
-
-    if model_name == "OpenAssistant/oasst-sft-4-pythia-12b-epoch-3.5":
-        run_config["use_lora"] = True
 
     if "starcoder" in model_name.lower():
         run_config["batch_size"] = int(run_config["batch_size"] / 1.5)

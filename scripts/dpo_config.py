@@ -248,7 +248,9 @@ def get_training_json(train_info: dict) -> dict:
         "warmup_steps": warmup_steps,
         "use_liger": get_use_liger(model_architecture),
         "optimizer": "paged_adamw_8bit",
-        "use_lora": config.get("use_lora", False),
+        # Temporary global override: run full-weight fine-tuning for every
+        # model size, regardless of the bucket's usual LoRA preference.
+        "use_lora": False,
         "disable_fa": disable_flash_attention(model_architecture, model_name),
         "gpu_nums": config["gpu_count"],
         "output_dir": train_info["output_dir"],
