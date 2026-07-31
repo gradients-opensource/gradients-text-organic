@@ -482,7 +482,7 @@ def main():
                 WhenToEvalHandler(train_request["end_time"], train_request["save_before_remaining_time"], periodic_save_steps=periodic_save_steps, steps_per_epoch=total_steps_per_epoch, max_steps=max_steps),
                 train_request["submission_dir"],
                 training_args.output_dir,
-                train_request["model_name"],
+                train_request["model_path"],
                 max_steps
             )
         ],

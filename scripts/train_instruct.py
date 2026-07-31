@@ -515,7 +515,7 @@ def main():
     )
     _trainer_kwargs = dict(
         model=model,
-        tokenizer=tokenizer,
+        processing_class=tokenizer,
         args=training_args,
         train_dataset=train_ds,
         eval_dataset=dev_ds,
@@ -525,7 +525,7 @@ def main():
                 when_to_eval_handler,
                 train_request["submission_dir"],
                 training_args.output_dir,
-                train_request["model_name"],
+                train_request["model_path"],
                 max_steps,
                 checking_step=checking_step,
                 total_steps_all_epochs=total_steps_all_epochs,
@@ -541,8 +541,6 @@ def main():
 
     if ckpt_avg is not None:
         ckpt_avg.trainer = trainer
-    trainer.tokenizer = tokenizer
-
     # ── Estimate dataset coverage (rough; refined with real timing below) ──
     # Coverage = how much of one epoch we can train in the budget. Drives
     # Gaussian difficulty subsampling, applied AFTER the search so it can use the

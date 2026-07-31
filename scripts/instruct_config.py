@@ -9,6 +9,7 @@ from model_utility import (
 from copy import deepcopy
 from lr_finder import estimate_starting_lr
 from adaptive_max_length import compute_max_length
+from model_config_compat import get_text_config, supports_sequence_packing
 
 
 FIXED_BS_CONFIG = {
@@ -226,9 +227,15 @@ def get_training_json(train_info: dict) -> dict:
         ),
     }
 
+    # Qwen3.5 contains recurrent Gated DeltaNet layers. The current packer can
+    # isolate attention segments, but cannot reset recurrent state between
+    # examples, so any packing mode would mix unrelated samples.
+    if not supports_sequence_packing(model_architecture):
+        run_config["packing"] = "False"
+        run_config["packing_mode"] = "none"
     # Non-FA models use naive packing (no Flash Attention varlen isolation).
     # Still much better than no packing (~2-3x throughput from reduced padding).
-    if run_config["disable_fa"] == "True" or model_architecture.strip().lower() in [
+    elif run_config["disable_fa"] == "True" or model_architecture.strip().lower() in [
         "optforcausallm"
     ]:
         run_config["packing"] = "True"
@@ -295,7 +302,7 @@ def get_training_json(train_info: dict) -> dict:
     model_max_pos = None
     try:
         from transformers import AutoConfig
-        cfg = AutoConfig.from_pretrained(train_info["model_path"])
+        cfg = get_text_config(AutoConfig.from_pretrained(train_info["model_path"]))
         model_max_pos = getattr(cfg, "max_position_embeddings", None)
     except Exception:
         pass

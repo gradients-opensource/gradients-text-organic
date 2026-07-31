@@ -32,16 +32,21 @@ RUN bash -c "source /workspace/axo_py/bin/activate && \
     deactivate"
 
 
-# install the main dependencies
+# vLLM pins the final PyTorch version, so FlashAttention must be compiled only
+# after vLLM has established that ABI.
 RUN pip install uv && \
     pip install -U packaging==23.2 setuptools==75.8.0 wheel ninja && \
     uv pip install -r /tmp/training_requirements.txt --system && \
     pip install hf_transfer==0.1.9 && \
     pip install tenacity==9.1.2 && \
     pip install tiktoken==0.9.0 && \
-    pip install flash-attn==v2.7.4.post1 --no-build-isolation && \
     uv pip install vllm==0.8.3 --system && \
+    pip install flash-attn==v2.7.4.post1 --no-build-isolation && \
     pip install "fiber @ git+https://github.com/rayonlabs/fiber.git@2.4.0"
+
+# Fail the image build early if the native Qwen3.5 architecture or the
+# Transformers-v5 PEFT stack is missing.
+RUN python -c "import peft; from transformers import Qwen3_5Config"
 
 COPY scripts /workspace/scripts
 RUN chmod +x /workspace/scripts/entrypoint.sh

@@ -3,7 +3,7 @@ GRPO = "grpo"
 INSTRUCT = "instruct"
 import re
 from huggingface_hub import HfApi
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig, AutoTokenizer, __version__ as transformers_version
 import glob
 from safetensors.torch import load_file
 from pathlib import Path
@@ -11,6 +11,8 @@ import torch
 import os
 import json
 import torch
+
+from model_config_compat import get_text_config
 
 MODEL_CONFIG = {
     "facebook/opt-1.3b": {"model_size": 1_300_000_000},
@@ -143,14 +145,18 @@ _FLASH_ATTN_HEAD_SIZES = {32, 64, 96, 128, 160, 192, 224, 256}
 def _has_compatible_head_size(model_path: str) -> bool:
     """Check if model's attention head size is supported by FlashAttention."""
     try:
-        config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
-        hidden_size = getattr(config, "hidden_size", None)
-        num_heads = getattr(config, "num_attention_heads", None)
-        if hidden_size and num_heads:
-            head_size = hidden_size // num_heads
-            if head_size not in _FLASH_ATTN_HEAD_SIZES:
-                print(f"[sn56] vLLM desativado: head_size={head_size} não suportado")
-                return False
+        config = get_text_config(
+            AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+        )
+        head_size = getattr(config, "head_dim", None)
+        if head_size is None:
+            hidden_size = getattr(config, "hidden_size", None)
+            num_heads = getattr(config, "num_attention_heads", None)
+            if hidden_size and num_heads:
+                head_size = hidden_size // num_heads
+        if head_size is not None and head_size not in _FLASH_ATTN_HEAD_SIZES:
+            print(f"[sn56] vLLM desativado: head_size={head_size} não suportado")
+            return False
     except Exception as e:
         print(f"[sn56] Não consegui verificar compatibilidade: {e}")
     return True
@@ -194,6 +200,15 @@ def fix_tokenizer_config(model_path: str) -> bool:
     Models saved with transformers v5 write extra_special_tokens as a list,
     which crashes transformers v4 (calls .keys() on it). Fix in-place before loading.
     """
+    # This is only a compatibility shim for the Transformers 4 tokenizer
+    # loader. Transformers 5 natively accepts the list representation and
+    # rewriting it there can corrupt a valid modern tokenizer config.
+    try:
+        if int(transformers_version.split(".", 1)[0]) >= 5:
+            return False
+    except (TypeError, ValueError):
+        pass
+
     if not isinstance(model_path, str) or not os.path.isdir(model_path):
         return False
     cfg_path = os.path.join(model_path, "tokenizer_config.json")

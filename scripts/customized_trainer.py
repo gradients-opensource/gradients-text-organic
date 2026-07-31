@@ -1,4 +1,5 @@
 from transformers import GenerationConfig
+from model_config_compat import should_restore_architectures
 import datetime
 from transformers import (
     TrainerCallback,
@@ -76,7 +77,7 @@ class CustomEvalSaveCallback(TrainerCallback):
         self._eval_timing_adjusted = False
 
     def _patch_submission_architectures(self):
-        """Restore original architectures in submission config.json after copy."""
+        """Restore valid architecture aliases after copying a checkpoint."""
         if not self._original_config:
             return
         config_path = os.path.join(self.submission_dir, "config.json")
@@ -88,7 +89,7 @@ class CustomEvalSaveCallback(TrainerCallback):
         try:
             with open(config_path) as f:
                 cfg = json.load(f)
-            if cfg.get("architectures") != orig_arch:
+            if should_restore_architectures(self._original_config, cfg):
                 cfg["architectures"] = orig_arch
                 with open(config_path, "w") as f:
                     json.dump(cfg, f, indent=2)

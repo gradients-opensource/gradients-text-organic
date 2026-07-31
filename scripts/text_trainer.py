@@ -49,6 +49,7 @@ from transformers import AutoConfig
 import lr_utils
 from logging_utils import get_logger
 from deadline_utils import format_training_deadline, resolve_training_deadline
+from model_config_compat import should_restore_architectures
 
 logger = get_logger(__name__)
 
@@ -126,12 +127,14 @@ def get_model_architecture(model_name: str) -> str:
 
 
 def patch_submission_config(model_path: str, submission_dir: str):
-    """Preserve original model's architectures in the submission config.json.
+    """Preserve valid architecture aliases in the submission config.json.
 
     Newer transformers versions alias some model classes on load (e.g.
     MistralForCausalLM -> LlamaForCausalLM). When save_pretrained writes
     the config, it uses the runtime class which may differ from the original.
     The validator's is_finetune check compares architectures and fails on mismatch.
+    Multimodal-wrapper to text-only projections are intentionally not patched:
+    restoring only the wrapper class would make the checkpoint unloadable.
     """
     sub_config_path = os.path.join(submission_dir, "config.json")
     base_config_path = os.path.join(model_path, "config.json")
@@ -143,11 +146,20 @@ def patch_submission_config(model_path: str, submission_dir: str):
         with open(sub_config_path) as f:
             sub_cfg = json.load(f)
         orig_arch = base_cfg.get("architectures")
-        if orig_arch and sub_cfg.get("architectures") != orig_arch:
+        if should_restore_architectures(base_cfg, sub_cfg):
             print(f"[config-patch] Restoring architectures: {sub_cfg.get('architectures')} -> {orig_arch}", flush=True)
             sub_cfg["architectures"] = orig_arch
             with open(sub_config_path, "w") as f:
                 json.dump(sub_cfg, f, indent=2)
+        elif (
+            base_cfg.get("model_type")
+            and sub_cfg.get("model_type") == f"{base_cfg['model_type']}_text"
+        ):
+            print(
+                "[config-patch] Keeping text-only architecture produced by "
+                "AutoModelForCausalLM",
+                flush=True,
+            )
     except Exception as e:
         print(f"[config-patch] Warning: {e}", flush=True)
 
