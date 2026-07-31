@@ -48,6 +48,7 @@ import bitsandbytes as bnb
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 import yaml
 from tokenize_grpo import get_dataset
+from training_args_compat import is_fsdp_enabled
 
 LOCAL_RANK = int(os.getenv("LOCAL_RANK", "0"))
 STANDARD_GRPO_EXTRA_COLUMN = "extra_data"
@@ -384,7 +385,7 @@ def main():
         if quantization_config is not None
         else {"": device_string}
     )
-    if len(training_args.fsdp) > 0 or is_deepspeed_zero3_enabled():
+    if is_fsdp_enabled(training_args) or is_deepspeed_zero3_enabled():
         device_map = None
     
     model_kwargs = dict(

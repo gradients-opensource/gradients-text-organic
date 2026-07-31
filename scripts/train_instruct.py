@@ -15,6 +15,7 @@ from customized_trainer import resize_if_needed, set_generation_config, CustomEv
 from checkpoint_avg_callback import AdaptiveTrainingCallback
 from lr_search import run_lr_search
 from kl_trainer import KLRegularizedTrainer, load_base_model
+from training_args_compat import is_fsdp_enabled
 
 # from packing.packed_dataset import PackedDataset
 from transformers import (
@@ -474,7 +475,7 @@ def main():
     # host RAM; disk-based averaging of consolidated checkpoints for sharded
     # (FSDP/DeepSpeed) or too-big models, where in-RAM snapshots are only shards.
     _shard_ds = getattr(training_args, "deepspeed", None) is not None
-    _sharded = _shard_ds or len(training_args.fsdp) > 0
+    _sharded = _shard_ds or is_fsdp_enabled(training_args)
     _trainable_bytes = sum(p.numel() for p in model.parameters() if p.requires_grad) * 2
     # RAM peak holds ~6x trainable bytes (best + 3-window + avg + stash).
     _avg_mode = "disk" if (_sharded or 6 * _trainable_bytes > 100e9) else "ram"
