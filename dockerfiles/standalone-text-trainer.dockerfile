@@ -44,9 +44,9 @@ RUN pip install uv && \
     pip install flash-attn==v2.7.4.post1 --no-build-isolation && \
     pip install "fiber @ git+https://github.com/rayonlabs/fiber.git@2.4.0"
 
-# Fail the image build early if the native Qwen3.5 architecture or the
-# Transformers-v5 PEFT stack is missing.
-RUN python -c "import peft; from transformers import Qwen3_5Config"
+# Fail the image build early if the native Qwen3.5 architecture, the
+# Transformers-v5 PEFT stack, or its minimum bitsandbytes version is missing.
+RUN python -c "import peft; from transformers import Qwen3_5Config; from transformers.utils import is_bitsandbytes_available; assert is_bitsandbytes_available(), 'bitsandbytes is missing or too old for this Transformers version'"
 
 COPY scripts /workspace/scripts
 RUN chmod +x /workspace/scripts/entrypoint.sh

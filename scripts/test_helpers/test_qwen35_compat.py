@@ -126,13 +126,15 @@ def test_instruct_config_disables_qwen35_packing_end_to_end():
 
 
 def test_training_stack_is_pinned_to_qwen35_compatible_versions():
-    requirements = (
-        Path(__file__).resolve().parents[1] / "training_requirements.txt"
-    ).read_text()
+    repo_root = Path(__file__).resolve().parents[2]
+    requirements = (repo_root / "scripts" / "training_requirements.txt").read_text()
+    dockerfile = (repo_root / "dockerfiles" / "standalone-text-trainer.dockerfile").read_text()
 
     assert "transformers==5.14.1" in requirements
     assert "tokenizers==0.22.2" in requirements
     assert "peft==0.20.0" in requirements
+    assert "bitsandbytes==0.46.1" in requirements
+    assert "is_bitsandbytes_available" in dockerfile
 
 
 def _tiny_qwen35_wrapper_config(config_class):
