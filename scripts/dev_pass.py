@@ -30,16 +30,28 @@ import contextlib
 import gc
 import os
 import shutil
+import time
 from inspect import signature as _signature
 
 import torch
 from transformers.trainer_utils import is_main_process
+
+from deadline_utils import DevPassDeadlineGuard
 
 
 def _unwrap(model):
     while hasattr(model, "module"):
         model = model.module
     return model
+
+
+def _all_ranks_agree(flag, device):
+    """Return true only when every distributed rank reports true."""
+    if not torch.distributed.is_initialized():
+        return flag
+    value = torch.tensor([1 if flag else 0], device=device, dtype=torch.int32)
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MIN)
+    return bool(value.item())
 
 
 def run_dev_pass(
@@ -52,6 +64,7 @@ def run_dev_pass(
     train_grad_accum,
     local_rank,
     log,
+    deadline_epoch=None,
 ):
     """One low-LR epoch over the trainer's eval (dev) set, then a weights-only
     save into submission_dir. Uses trainer.get_eval_dataloader() so batches are
@@ -64,11 +77,21 @@ def run_dev_pass(
     ddp_model = getattr(trainer, "model_wrapped", None) or trainer.model
     unwrapped = _unwrap(ddp_model)
     device = next(unwrapped.parameters()).device
+    deadline_guard = DevPassDeadlineGuard(deadline_epoch)
+
+    local_can_start, _, available = deadline_guard.can_finish(1)
+    if not _all_ranks_agree(local_can_start, device):
+        if is_main_process(local_rank):
+            log(
+                "[sn56][devfit] pulando: prazo sem margem para passe opcional "
+                f"(~{available:.0f}s úteis)"
+            )
+        return False
 
     trainable = [p for p in unwrapped.parameters() if p.requires_grad]
     if not trainable:
         log("[sn56][devfit] sem parâmetros treináveis, pulando")
-        return
+        return False
 
     # Drop the training optimizer + stale grads to free room for a fresh,
     # momentum-free dev optimizer.
@@ -99,7 +122,7 @@ def run_dev_pass(
         steps_in_epoch = int(_t.item())
     if steps_in_epoch == 0:
         log("[sn56][devfit] dev loader vazio, pulando")
-        return
+        return False
 
     # training_step normalizes the loss by current_gradient_accumulation_steps.
     try:
@@ -113,9 +136,33 @@ def run_dev_pass(
 
     ddp_model.train()
     n_opt = 0
+    micro_steps_done = 0
+    completed_epoch = True
+    iteration_started = time.perf_counter()
     for step, inputs in enumerate(loader):
         if step >= steps_in_epoch:   # honor the synced step count on every rank
             break
+        local_can_finish, projected, available = deadline_guard.can_finish(
+            steps_in_epoch - step
+        )
+        all_can_finish = _all_ranks_agree(local_can_finish, device)
+        if not all_can_finish:
+            completed_epoch = False
+            if is_main_process(local_rank):
+                if local_can_finish:
+                    projection_text = "ao menos um rank sem janela suficiente"
+                elif projected is not None and available is not None:
+                    projection_text = (
+                        f"projeção ~{projected:.0f}s, janela ~{available:.0f}s"
+                    )
+                else:
+                    projection_text = f"janela útil esgotada ({available:.0f}s)"
+                log(
+                    f"[sn56][devfit] interrompendo antes do prazo "
+                    f"({projection_text}); mantendo checkpoint selecionado"
+                )
+            break
+
         do_sync = ((step + 1) % accum == 0) or ((step + 1) == steps_in_epoch)
         # We bypass the Trainer's prefetch-aware loop, so set the flag ourselves.
         accelerator.gradient_state._set_sync_gradients(do_sync)
@@ -131,10 +178,30 @@ def run_dev_pass(
             dev_opt.step()
             ddp_model.zero_grad(set_to_none=True)
             n_opt += 1
+        # Includes dataloader wait and the rank-agreement collective as well as
+        # model compute, so the projection represents real wall-clock cost.
+        deadline_guard.record_step(time.perf_counter() - iteration_started)
+        micro_steps_done += 1
+        iteration_started = time.perf_counter()
+
+    # Re-check immediately before the potentially expensive model write. The
+    # guard's completion reserve is deliberately untouched by dev training.
+    if completed_epoch:
+        local_save_window, _, available = deadline_guard.can_finish(0)
+        if not _all_ranks_agree(local_save_window, device):
+            completed_epoch = False
+            if is_main_process(local_rank):
+                log(
+                    f"[sn56][devfit] sem janela segura para salvar "
+                    f"(~{available:.0f}s úteis); mantendo checkpoint selecionado"
+                )
 
     eff = per_device_eval * accum * max(1, getattr(accelerator, "num_processes", 1))
-    log(f"[sn56][devfit] {steps_in_epoch} micro / {n_opt} opt-steps sobre dev "
-        f"@ lr={min_lr:.2e} (lote efetivo ~{eff}, igual ao treino)")
+    log(
+        f"[sn56][devfit] {micro_steps_done}/{steps_in_epoch} micro / "
+        f"{n_opt} opt-steps sobre dev @ lr={min_lr:.2e} "
+        f"(lote efetivo ~{eff}, igual ao treino)"
+    )
 
     # Free the dev optimizer before the save / any NCCL.
     del dev_opt
@@ -143,12 +210,22 @@ def run_dev_pass(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+    if not completed_epoch:
+        try:
+            accelerator.gradient_state._set_sync_gradients(True)
+        except Exception:
+            pass
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()
+        return False
+
     if is_main_process(local_rank):
         _save_weights_only(unwrapped, submission_dir, log)
 
     # Keep the process group aligned for a clean shutdown.
     if torch.distributed.is_initialized():
         torch.distributed.barrier()
+    return True
 
 
 def _is_weight_file(name):

@@ -5,6 +5,7 @@ that absolute Unix timestamp so startup work and retries cannot reset the
 budget.  The fallback is kept for direct/manual invocations of text_trainer.
 """
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -12,6 +13,9 @@ from typing import Optional
 SHELL_RESERVE_SECONDS = 5 * 60
 MINIMUM_TRAINING_SECONDS = 60
 DEADLINE_FORMAT = "%Y-%m-%d %H:%M:%S"
+DEV_PASS_COMPLETION_RESERVE_SECONDS = 3 * 60
+DEV_PASS_RUNTIME_MARGIN = 1.5
+DEV_PASS_MIN_TIMING_SAMPLES = 3
 
 
 def resolve_training_deadline(
@@ -62,6 +66,68 @@ def finalization_reserve_minutes(
     evaluation_count = max(1, int(evaluation_count))
     measured_minutes = evaluation_runtime_seconds * evaluation_count * 1.5 / 60
     return base_minutes + measured_minutes
+
+
+class DevPassDeadlineGuard:
+    """Decide whether an optional dev pass can still finish before timeout.
+
+    The first few micro-batches measure the real dev-training cost. After that,
+    every next micro-batch is allowed only if the projected remaining epoch plus
+    checkpoint/process cleanup fits before the shared shell deadline.
+    """
+
+    def __init__(
+        self,
+        deadline_epoch: Optional[int],
+        completion_reserve_seconds: float = DEV_PASS_COMPLETION_RESERVE_SECONDS,
+        runtime_margin: float = DEV_PASS_RUNTIME_MARGIN,
+        min_timing_samples: int = DEV_PASS_MIN_TIMING_SAMPLES,
+    ):
+        self.deadline_epoch = deadline_epoch
+        self.completion_reserve_seconds = max(
+            0.0, float(completion_reserve_seconds)
+        )
+        self.runtime_margin = max(1.0, float(runtime_margin))
+        self.min_timing_samples = max(1, int(min_timing_samples))
+        self._runtime_total = 0.0
+        self._runtime_max = 0.0
+        self._runtime_samples = 0
+
+    def record_step(self, runtime_seconds: float) -> None:
+        runtime_seconds = max(0.0, float(runtime_seconds))
+        self._runtime_total += runtime_seconds
+        self._runtime_max = max(self._runtime_max, runtime_seconds)
+        self._runtime_samples += 1
+
+    def can_finish(
+        self,
+        remaining_steps: int,
+        *,
+        now_epoch: Optional[float] = None,
+    ) -> tuple[bool, Optional[float], Optional[float]]:
+        """Return ``(allowed, projected_work, available_work_window)``."""
+        if self.deadline_epoch is None:
+            return True, None, None
+
+        now_epoch = time.time() if now_epoch is None else float(now_epoch)
+        available = (
+            float(self.deadline_epoch)
+            - now_epoch
+            - self.completion_reserve_seconds
+        )
+        if available <= 0:
+            return False, None, available
+
+        if self._runtime_samples < self.min_timing_samples:
+            return True, None, available
+
+        average_runtime = self._runtime_total / self._runtime_samples
+        conservative_runtime = max(
+            self._runtime_max,
+            average_runtime * self.runtime_margin,
+        )
+        projected = max(0, int(remaining_steps)) * conservative_runtime
+        return projected < available, projected, available
 
 
 def check_remaining_time_less_than_minutes(end_time: str, minutes: float) -> bool:

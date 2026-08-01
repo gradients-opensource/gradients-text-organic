@@ -899,6 +899,7 @@ def main():
                 train_per_device=training_args.per_device_train_batch_size,
                 train_grad_accum=training_args.gradient_accumulation_steps,
                 local_rank=LOCAL_RANK, log=log_info,
+                deadline_epoch=train_request.get("training_deadline_epoch"),
             )
         else:
             log_info(
