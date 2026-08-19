@@ -31,6 +31,7 @@ import argparse
 import math
 from customized_trainer import resize_if_needed, set_generation_config, GRPOCustomEvalSaveCallback, WhenToEvalHandler, init_wandb
 from transformers.modeling_utils import is_deepspeed_zero3_enabled
+from liger_compat import resolve_causal_lm_model_class
 import os
 import glob
 from transformers import (
@@ -401,12 +402,11 @@ def main():
 
     log_info(f"args finais: {training_args}")
 
-    if training_args.use_liger:
-        from liger_kernel.transformers import AutoLigerKernelForCausalLM
-
-        model_class = AutoLigerKernelForCausalLM
-    else:
-        model_class = transformers.AutoModelForCausalLM
+    model_class = resolve_causal_lm_model_class(
+        training_args.use_liger,
+        transformers.AutoModelForCausalLM,
+        log_info,
+    )
 
     log_info(f"Carregando modelo: {train_request['model_path']}, turbo={training_args.use_liger}")
     model = model_class.from_pretrained(train_request["model_path"], **model_kwargs)

@@ -16,6 +16,7 @@ from checkpoint_avg_callback import AdaptiveTrainingCallback
 from lr_search import run_lr_search
 from kl_trainer import KLRegularizedTrainer, load_base_model
 from training_args_compat import is_fsdp_enabled
+from liger_compat import resolve_causal_lm_model_class
 
 # from packing.packed_dataset import PackedDataset
 from transformers import (
@@ -102,11 +103,11 @@ def print_trainable_parameters(model):
     
 
 def load_lora_model(training_args: TrainingArguments, model_path: str, lora_args: LoraArguments, token_nums: int):
-    if training_args.use_liger:
-        from liger_kernel.transformers import AutoLigerKernelForCausalLM
-        model_class = AutoLigerKernelForCausalLM
-    else:
-        model_class = transformers.AutoModelForCausalLM
+    model_class = resolve_causal_lm_model_class(
+        training_args.use_liger,
+        transformers.AutoModelForCausalLM,
+        log_info,
+    )
 
     model = model_class.from_pretrained(
         model_path,
@@ -163,13 +164,13 @@ def load_lora_model(training_args: TrainingArguments, model_path: str, lora_args
 
 
 def load_model(training_args: TrainingArguments, model_path: str, token_nums: int):
-    model_class = transformers.AutoModelForCausalLM
-    
-    if training_args.use_liger:
-        from liger_kernel.transformers import AutoLigerKernelForCausalLM
-
+    model_class = resolve_causal_lm_model_class(
+        training_args.use_liger,
+        transformers.AutoModelForCausalLM,
+        log_info,
+    )
+    if model_class is not transformers.AutoModelForCausalLM:
         log_info("--- turbo ativo ---")
-        model_class = AutoLigerKernelForCausalLM
     
     attn_implementation="flash_attention_2" if not training_args.disable_fa else "eager"
     if training_args.use_attn_implementation:
